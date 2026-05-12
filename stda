@@ -1,0 +1,1504 @@
+"""
+AID843 – STDA-I | Programming Assignment 3
+Spatio-Temporal ML & Data Mining on Chicago Divvy Bike-Share (April 2022)
+==========================================================================
+Tasks covered:
+  1. Feature Engineering – Spatial & Temporal
+  2. ML Models – Spatial (clustering, classification, regression)
+  3. ML Models – Temporal (classification, regression, forecasting)
+  4. Spatial Data Mining (KDE, Moran's I, Getis-Ord G*, colocation, DBSCAN)
+  5. Temporal Data Mining (sequence mining, motif detection, anomaly detection)
+  6. Joint Inference & Visualizations
+"""
+
+import os, warnings, itertools
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import matplotlib.colors as mcolors
+from matplotlib.patches import Patch
+import seaborn as sns
+from scipy import stats
+from scipy.spatial import distance_matrix as scipy_dist
+from scipy.signal import find_peaks
+from sklearn.cluster import KMeans, DBSCAN, AgglomerativeClustering
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor, IsolationForest
+from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge
+from sklearn.preprocessing import StandardScaler, LabelEncoder, MinMaxScaler
+from sklearn.decomposition import PCA
+from sklearn.metrics import (classification_report, confusion_matrix,
+                              mean_absolute_error, mean_squared_error, r2_score,
+                              silhouette_score, adjusted_rand_score)
+from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.pipeline import Pipeline
+from sklearn.neighbors import LocalOutlierFactor, NearestNeighbors
+import networkx as nx
+
+warnings.filterwarnings('ignore')
+sns.set_theme(style='whitegrid', palette='muted')
+plt.rcParams.update({'figure.dpi': 120, 'font.size': 11})
+
+# ── Output directories ────────────────────────────────────────────────────────
+DIRS = ['outputs/eda', 'outputs/features', 'outputs/spatial_ml',
+        'outputs/temporal_ml', 'outputs/spatial_mining',
+        'outputs/temporal_mining', 'outputs/joint', 'outputs/tables']
+for d in DIRS:
+    os.makedirs(d, exist_ok=True)
+
+print("Setup complete")
+
+# =============================================================================
+# SECTION 1 – DATA LOADING & PREPROCESSING
+# =============================================================================
+print("\n" + "="*60)
+print("SECTION 1 – DATA LOADING & PREPROCESSING")
+print("="*60)
+
+DATA_PATH = '202204-divvy-tripdata.csv'
+df = pd.read_csv(DATA_PATH, parse_dates=['started_at', 'ended_at'], low_memory=False)
+
+print(f"Raw shape: {df.shape}")
+print(f"Columns: {list(df.columns)}")
+
+# ── Cleaning ──────────────────────────────────────────────────────────────────
+df.drop_duplicates(subset='ride_id', inplace=True)
+df.dropna(subset=['started_at','ended_at','start_lat','start_lng'], inplace=True)
+df['duration_min'] = (df['ended_at'] - df['started_at']).dt.total_seconds() / 60
+df = df[(df['duration_min'] >= 1) & (df['duration_min'] <= 1440)]
+
+# Remove extreme lat/lon (keep Chicago area)
+df = df[(df['start_lat'].between(41.6, 42.1)) &
+        (df['start_lng'].between(-88.0, -87.5))]
+df = df[(df['end_lat'].between(41.6, 42.1)) &
+        (df['end_lng'].between(-88.0, -87.5))]
+
+print(f"Clean shape: {df.shape}")
+
+# =============================================================================
+# SECTION 2 – FEATURE ENGINEERING (SPATIAL + TEMPORAL)
+# =============================================================================
+print("\n" + "="*60)
+print("SECTION 2 – FEATURE ENGINEERING")
+print("="*60)
+
+# ── Temporal features ─────────────────────────────────────────────────────────
+df['hour']         = df['started_at'].dt.hour
+df['day_of_week']  = df['started_at'].dt.dayofweek
+df['day_name']     = df['started_at'].dt.day_name()
+df['date']         = df['started_at'].dt.date
+df['week']         = df['started_at'].dt.isocalendar().week.astype(int)
+df['is_weekend']   = df['day_of_week'].isin([5,6]).astype(int)
+df['month']        = df['started_at'].dt.month
+df['sin_hour']     = np.sin(2 * np.pi * df['hour'] / 24)
+df['cos_hour']     = np.cos(2 * np.pi * df['hour'] / 24)
+df['sin_dow']      = np.sin(2 * np.pi * df['day_of_week'] / 7)
+df['cos_dow']      = np.cos(2 * np.pi * df['day_of_week'] / 7)
+df['period_of_day'] = pd.cut(df['hour'], bins=[-1,5,11,17,20,23],
+                              labels=['Night','Morning','Afternoon','Evening','Late'])
+
+# ── Spatial features ──────────────────────────────────────────────────────────
+# Haversine distance (km)
+def haversine(lat1, lon1, lat2, lon2):
+    R = 6371
+    phi1, phi2 = np.radians(lat1), np.radians(lat2)
+    dphi   = np.radians(lat2 - lat1)
+    dlambda = np.radians(lon2 - lon1)
+    a = np.sin(dphi/2)**2 + np.cos(phi1)*np.cos(phi2)*np.sin(dlambda/2)**2
+    return 2*R*np.arcsin(np.sqrt(a))
+
+df['trip_distance_km'] = haversine(df['start_lat'], df['start_lng'],
+                                   df['end_lat'],   df['end_lng'])
+df['speed_kmh'] = df['trip_distance_km'] / (df['duration_min'] / 60 + 1e-9)
+df['speed_kmh'] = df['speed_kmh'].clip(0, 60)
+
+# Grid cell (spatial discretization into 0.01° ~ 1km cells)
+df['grid_lat'] = (df['start_lat'] / 0.01).astype(int) * 0.01
+df['grid_lng'] = (df['start_lng'] / 0.01).astype(int) * 0.01
+df['grid_id']  = df['grid_lat'].astype(str) + '_' + df['grid_lng'].astype(str)
+
+# Chicago city center distance
+CENTER_LAT, CENTER_LNG = 41.8827, -87.6233
+df['dist_center_km'] = haversine(df['start_lat'], df['start_lng'],
+                                  CENTER_LAT, CENTER_LNG)
+
+# Bearing (direction of trip)
+def bearing(lat1, lon1, lat2, lon2):
+    dlon = np.radians(lon2 - lon1)
+    x = np.sin(dlon) * np.cos(np.radians(lat2))
+    y = (np.cos(np.radians(lat1)) * np.sin(np.radians(lat2)) -
+         np.sin(np.radians(lat1)) * np.cos(np.radians(lat2)) * np.cos(dlon))
+    b = np.degrees(np.arctan2(x, y))
+    return (b + 360) % 360
+
+df['bearing'] = bearing(df['start_lat'], df['start_lng'],
+                         df['end_lat'], df['end_lng'])
+df['sin_bearing'] = np.sin(np.radians(df['bearing']))
+df['cos_bearing'] = np.cos(np.radians(df['bearing']))
+
+# Encode categoricals
+le_type = LabelEncoder()
+df['bike_type_enc'] = le_type.fit_transform(df['rideable_type'])
+df['member_enc']    = (df['member_casual'] == 'member').astype(int)
+
+print("Feature engineering complete")
+print(f"  Temporal features : hour, day_of_week, is_weekend, sin/cos cyclical encoding")
+print(f"  Spatial features  : trip_distance_km, speed_kmh, dist_center_km, bearing, grid_id")
+
+# Save feature summary
+feat_summary = pd.DataFrame({
+    'Feature': ['hour','sin_hour','cos_hour','day_of_week','sin_dow','cos_dow',
+                'is_weekend','period_of_day','trip_distance_km','speed_kmh',
+                'dist_center_km','bearing','sin_bearing','cos_bearing','grid_id'],
+    'Type': ['Temporal']*8 + ['Spatial']*7,
+    'Description': [
+        'Hour of day (0-23)', 'Sine of hour (cyclic)', 'Cosine of hour (cyclic)',
+        'Day of week (0=Mon)', 'Sine of day (cyclic)', 'Cosine of day (cyclic)',
+        'Weekend flag (0/1)', 'Time-of-day period',
+        'Haversine distance start→end (km)', 'Average trip speed (km/h)',
+        'Distance from city center (km)', 'Direction of trip (°)',
+        'Sine of bearing', 'Cosine of bearing', '0.01° grid cell ID']
+})
+feat_summary.to_csv('outputs/tables/feature_summary.csv', index=False)
+
+# =============================================================================
+# SECTION 3 – EXPLORATORY DATA ANALYSIS
+# =============================================================================
+print("\n" + "="*60)
+print("SECTION 3 – EXPLORATORY DATA ANALYSIS")
+print("="*60)
+
+# ── Fig 1: Feature distributions overview ─────────────────────────────────────
+fig, axes = plt.subplots(2, 3, figsize=(16, 10))
+
+axes[0,0].hist(df['duration_min'], bins=60, color='#4C72B0', edgecolor='white', alpha=0.85)
+axes[0,0].set_title('Fig 1a – Trip Duration Distribution')
+axes[0,0].set_xlabel('Duration (min)'); axes[0,0].set_xlim(0,90)
+
+axes[0,1].hist(df['trip_distance_km'], bins=60, color='#DD8452', edgecolor='white', alpha=0.85)
+axes[0,1].set_title('Fig 1b – Trip Distance Distribution')
+axes[0,1].set_xlabel('Distance (km)')
+
+axes[0,2].hist(df['speed_kmh'], bins=60, color='#55A868', edgecolor='white', alpha=0.85)
+axes[0,2].set_title('Fig 1c – Trip Speed Distribution')
+axes[0,2].set_xlabel('Speed (km/h)')
+
+axes[1,0].hist(df['dist_center_km'], bins=60, color='#C44E52', edgecolor='white', alpha=0.85)
+axes[1,0].set_title('Fig 1d – Distance from City Center')
+axes[1,0].set_xlabel('Distance (km)')
+
+df.groupby('hour').size().plot(kind='bar', ax=axes[1,1], color='#8172B2', edgecolor='white')
+axes[1,1].set_title('Fig 1e – Rides by Hour of Day')
+axes[1,1].set_xlabel('Hour'); axes[1,1].set_ylabel('Count')
+axes[1,1].tick_params(axis='x', rotation=0)
+
+df.groupby('member_casual').size().plot(kind='pie', ax=axes[1,2],
+    autopct='%1.1f%%', colors=['#4C72B0','#DD8452'])
+axes[1,2].set_title('Fig 1f – Member vs Casual Split')
+axes[1,2].set_ylabel('')
+
+plt.suptitle('Figure 1 – Exploratory Data Analysis: Feature Distributions', fontsize=13, y=1.01)
+plt.tight_layout()
+plt.savefig('outputs/eda/fig1_feature_distributions.png', bbox_inches='tight')
+plt.close()
+print(" Fig 1 saved")
+
+# ── Fig 2: Spatial distribution of trip origins ───────────────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+
+# Hexbin density map
+sample = df.sample(min(50000, len(df)), random_state=42)
+hb = axes[0].hexbin(sample['start_lng'], sample['start_lat'],
+                     gridsize=60, cmap='YlOrRd', mincnt=1)
+plt.colorbar(hb, ax=axes[0], label='Trip Count')
+axes[0].set_title('Figure 2a – Spatial Density of Trip Origins (Hexbin)')
+axes[0].set_xlabel('Longitude'); axes[0].set_ylabel('Latitude')
+
+# Member vs Casual spatial
+for label, color in [('member','#4C72B0'), ('casual','#DD8452')]:
+    sub = sample[sample['member_casual']==label]
+    axes[1].scatter(sub['start_lng'], sub['start_lat'],
+                    s=0.3, alpha=0.3, c=color, label=label)
+axes[1].set_title('Figure 2b – Origin Points by User Type')
+axes[1].set_xlabel('Longitude')
+axes[1].legend(markerscale=15, title='User Type')
+
+plt.tight_layout()
+plt.savefig('outputs/eda/fig2_spatial_distribution.png')
+plt.close()
+print(" Fig 2 saved")
+
+# ── Fig 3: Temporal overview ──────────────────────────────────────────────────
+day_order = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday']
+fig, axes = plt.subplots(1, 2, figsize=(15, 6))
+
+daily = df.groupby('date').size()
+daily.index = pd.to_datetime(daily.index)
+axes[0].plot(daily.index, daily.values, color='#4C72B0', linewidth=2)
+axes[0].fill_between(daily.index, daily.values, alpha=0.2, color='#4C72B0')
+axes[0].set_title('Figure 3a – Daily Ride Counts')
+axes[0].set_xlabel('Date'); axes[0].set_ylabel('Rides')
+
+dow = df.groupby(['day_name','member_casual']).size().unstack(fill_value=0).reindex(day_order)
+dow.plot(kind='bar', ax=axes[1], color=['#DD8452','#4C72B0'], edgecolor='white', width=0.7)
+axes[1].set_title('Figure 3b – Rides by Day of Week')
+axes[1].set_xlabel('Day'); axes[1].tick_params(axis='x', rotation=30)
+
+plt.tight_layout()
+plt.savefig('outputs/eda/fig3_temporal_overview.png')
+plt.close()
+print(" Fig 3 saved")
+
+# ── Fig 4: Correlation heatmap of features ────────────────────────────────────
+num_cols = ['duration_min','trip_distance_km','speed_kmh','dist_center_km',
+            'hour','day_of_week','is_weekend','member_enc','bike_type_enc']
+corr = df[num_cols].corr()
+
+fig, ax = plt.subplots(figsize=(11, 9))
+mask = np.triu(np.ones_like(corr, dtype=bool))
+sns.heatmap(corr, mask=mask, annot=True, fmt='.2f', cmap='RdBu_r',
+            center=0, ax=ax, linewidths=0.5,
+            cbar_kws={'shrink': 0.8})
+ax.set_title('Figure 4 – Feature Correlation Matrix')
+plt.tight_layout()
+plt.savefig('outputs/features/fig4_correlation_heatmap.png')
+plt.close()
+print(" Fig 4 saved")
+
+# ── Fig 5: PCA on spatial-temporal features ────────────────────────────────────
+feat_cols = ['sin_hour','cos_hour','sin_dow','cos_dow','is_weekend',
+             'trip_distance_km','speed_kmh','dist_center_km',
+             'sin_bearing','cos_bearing','member_enc']
+feat_df = df[feat_cols].dropna()
+scaler = StandardScaler()
+X_scaled = scaler.fit_transform(feat_df)
+
+pca = PCA(n_components=6)
+X_pca = pca.fit_transform(X_scaled)
+
+fig, axes = plt.subplots(1, 2, figsize=(15, 6))
+
+colors = df.loc[feat_df.index, 'member_enc'].values
+sc = axes[0].scatter(X_pca[:,0], X_pca[:,1], c=colors, s=1, alpha=0.3,
+                      cmap='coolwarm')
+plt.colorbar(sc, ax=axes[0], label='Member (1) / Casual (0)')
+axes[0].set_title('Figure 5a – PCA: PC1 vs PC2 (colored by user type)')
+axes[0].set_xlabel(f'PC1 ({pca.explained_variance_ratio_[0]*100:.1f}%)')
+axes[0].set_ylabel(f'PC2 ({pca.explained_variance_ratio_[1]*100:.1f}%)')
+
+axes[1].bar(range(1, 7), pca.explained_variance_ratio_ * 100,
+             color='#4C72B0', edgecolor='white')
+axes[1].plot(range(1, 7), np.cumsum(pca.explained_variance_ratio_)*100,
+              'r-o', linewidth=2, label='Cumulative')
+axes[1].set_title('Figure 5b – PCA Explained Variance')
+axes[1].set_xlabel('Principal Component')
+axes[1].set_ylabel('Variance Explained (%)')
+axes[1].legend()
+
+plt.tight_layout()
+plt.savefig('outputs/features/fig5_pca.png')
+plt.close()
+
+# Save PCA loadings
+loadings = pd.DataFrame(pca.components_.T, index=feat_cols,
+                         columns=[f'PC{i+1}' for i in range(6)])
+loadings.to_csv('outputs/tables/pca_loadings.csv')
+print(" Fig 5 saved | PCA loadings saved")
+
+# =============================================================================
+# SECTION 4 – SPATIAL MACHINE LEARNING
+# =============================================================================
+print("\n" + "="*60)
+print("SECTION 4 – SPATIAL ML MODELS")
+print("="*60)
+
+# ── 4a. K-Means Spatial Clustering ───────────────────────────────────────────
+print("\n--- 4a. K-Means Clustering ---")
+coords = df[['start_lat','start_lng']].dropna().sample(50000, random_state=42).reset_index(drop=True)
+
+inertias, sil_scores = [], []
+K_range = range(2, 11)
+
+for k in K_range:
+    km = KMeans(n_clusters=k, random_state=42, n_init=10)
+
+    labels = km.fit_predict(coords)
+    inertias.append(km.inertia_)
+
+    sample = coords.sample(5000, random_state=0).reset_index(drop=True)
+    sample_labels = km.fit_predict(sample)
+
+    sil_scores.append(silhouette_score(sample, sample_labels))
+
+# Fit best K
+best_k = K_range[np.argmax(sil_scores)]
+print(f"  Best K (silhouette): {best_k}")
+km_best = KMeans(n_clusters=best_k, random_state=42, n_init=10)
+coords = df[['start_lat','start_lng']].dropna().sample(50000, random_state=42)
+coords = coords.copy()
+coords['cluster'] = km_best.fit_predict(coords)
+
+# ── Fig 6: K-Means results ────────────────────────────────────────────────────
+fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+
+axes[0].plot(K_range, inertias, 'b-o', linewidth=2)
+axes[0].set_title('Figure 6a – Elbow Method (K-Means)')
+axes[0].set_xlabel('K'); axes[0].set_ylabel('Inertia')
+
+axes[1].plot(K_range, sil_scores, 'g-o', linewidth=2)
+axes[1].axvline(best_k, color='red', linestyle='--', label=f'Best K={best_k}')
+axes[1].set_title('Figure 6b – Silhouette Score vs K')
+axes[1].set_xlabel('K'); axes[1].set_ylabel('Silhouette Score')
+axes[1].legend()
+
+colors_k = plt.cm.tab10(np.linspace(0, 1, best_k))
+for c in range(best_k):
+    mask = coords['cluster'] == c
+    axes[2].scatter(coords[mask]['start_lng'], coords[mask]['start_lat'],
+                    s=1, alpha=0.3, color=colors_k[c], label=f'C{c}')
+centers = km_best.cluster_centers_
+axes[2].scatter(centers[:,1], centers[:,0], s=200, c='black',
+                marker='X', zorder=5, label='Centroids')
+axes[2].set_title(f'Figure 6c – K-Means Clusters (K={best_k})')
+axes[2].set_xlabel('Longitude'); axes[2].set_ylabel('Latitude')
+axes[2].legend(markerscale=8, fontsize=8)
+
+plt.tight_layout()
+plt.savefig('outputs/spatial_ml/fig6_kmeans_clusters.png')
+plt.close()
+
+# Save cluster stats
+coords_full = df[['start_lat','start_lng','duration_min',
+                   'trip_distance_km','member_enc']].dropna().sample(50000, random_state=42).copy()
+coords_full['cluster'] = km_best.predict(coords_full[['start_lat','start_lng']])
+cluster_stats = coords_full.groupby('cluster').agg(
+    count=('duration_min','count'),
+    avg_duration=('duration_min','mean'),
+    avg_distance=('trip_distance_km','mean'),
+    pct_member=('member_enc','mean')
+).round(3)
+cluster_stats.to_csv('outputs/tables/kmeans_cluster_stats.csv')
+print(f" K-Means done | Best K={best_k}")
+
+# ── 4b. DBSCAN Spatial Clustering ────────────────────────────────────────────
+print("\n--- 4b. DBSCAN Clustering ---")
+# Use a sample for speed
+db_sample = df[['start_lat','start_lng']].dropna().sample(20000, random_state=42).copy()
+
+# Scale coords
+sc_coords = StandardScaler()
+db_scaled = sc_coords.fit_transform(db_sample)
+
+db = DBSCAN(eps=0.3, min_samples=20)
+db_sample['cluster'] = db.fit_predict(db_scaled)
+
+n_clusters_db = len(set(db_sample['cluster'])) - (1 if -1 in db_sample['cluster'].values else 0)
+n_noise_db    = (db_sample['cluster'] == -1).sum()
+print(f"  DBSCAN clusters: {n_clusters_db} | Noise points: {n_noise_db}")
+
+# ── Fig 7: DBSCAN results ─────────────────────────────────────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(15, 7))
+
+# DBSCAN map
+unique_labels = sorted(db_sample['cluster'].unique())
+cmap_db = plt.cm.get_cmap('tab20', max(n_clusters_db, 1))
+for lbl in unique_labels:
+    mask = db_sample['cluster'] == lbl
+    if lbl == -1:
+        axes[0].scatter(db_sample[mask]['start_lng'], db_sample[mask]['start_lat'],
+                        s=0.5, c='lightgrey', alpha=0.3, label='Noise')
+    else:
+        axes[0].scatter(db_sample[mask]['start_lng'], db_sample[mask]['start_lat'],
+                        s=1, alpha=0.4, color=cmap_db(lbl % 20))
+axes[0].set_title(f'Figure 7a – DBSCAN Clusters ({n_clusters_db} clusters)')
+axes[0].set_xlabel('Longitude'); axes[0].set_ylabel('Latitude')
+
+# Cluster size distribution (top-20)
+cluster_sizes = db_sample[db_sample['cluster']>=0]['cluster'].value_counts().head(20)
+axes[1].bar(range(len(cluster_sizes)), cluster_sizes.values, color='#4C72B0', edgecolor='white')
+axes[1].set_title('Figure 7b – DBSCAN Cluster Sizes (Top 20)')
+axes[1].set_xlabel('Cluster ID'); axes[1].set_ylabel('Point Count')
+
+plt.tight_layout()
+plt.savefig('outputs/spatial_ml/fig7_dbscan.png')
+plt.close()
+print(" Fig 7 saved")
+
+# ── 4c. Random Forest – Spatial Classification (predict member/casual) ────────
+print("\n--- 4c. RF Spatial Classification ---")
+sp_feats = ['start_lat','start_lng','dist_center_km','sin_bearing',
+            'cos_bearing','trip_distance_km','grid_lat','grid_lng']
+sp_target = 'member_enc'
+
+clf_df = df[sp_feats + [sp_target]].dropna()
+X_sp = clf_df[sp_feats].values
+y_sp = clf_df[sp_target].values
+
+X_tr, X_te, y_tr, y_te = train_test_split(X_sp, y_sp, test_size=0.2,
+                                            random_state=42, stratify=y_sp)
+rf_clf = RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=-1)
+rf_clf.fit(X_tr, y_tr)
+y_pred_clf = rf_clf.predict(X_te)
+
+report_clf = classification_report(y_te, y_pred_clf,
+                                    target_names=['Casual','Member'], output_dict=True)
+report_df = pd.DataFrame(report_clf).T
+report_df.to_csv('outputs/tables/rf_spatial_classification.csv')
+print(f"  RF Accuracy: {report_clf['accuracy']:.4f}")
+
+# ── 4d. Random Forest – Spatial Regression (predict duration) ─────────────────
+print("\n--- 4d. RF Spatial Regression ---")
+sp_reg_feats = ['start_lat','start_lng','dist_center_km',
+                'trip_distance_km','sin_bearing','cos_bearing',
+                'hour','is_weekend','member_enc']
+reg_df = df[sp_reg_feats + ['duration_min']].dropna()
+X_r = reg_df[sp_reg_feats].values
+y_r = reg_df['duration_min'].values
+
+Xr_tr, Xr_te, yr_tr, yr_te = train_test_split(X_r, y_r, test_size=0.2, random_state=42)
+rf_reg = RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)
+rf_reg.fit(Xr_tr, yr_tr)
+yr_pred = rf_reg.predict(Xr_te)
+
+mae_sp  = mean_absolute_error(yr_te, yr_pred)
+rmse_sp = np.sqrt(mean_squared_error(yr_te, yr_pred))
+r2_sp   = r2_score(yr_te, yr_pred)
+print(f"  RF Regression – MAE={mae_sp:.2f}  RMSE={rmse_sp:.2f}  R²={r2_sp:.4f}")
+
+pd.DataFrame({'MAE':[mae_sp],'RMSE':[rmse_sp],'R2':[r2_sp]}).to_csv(
+    'outputs/tables/rf_spatial_regression.csv', index=False)
+
+# ── Fig 8: Spatial ML results ─────────────────────────────────────────────────
+fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+
+# Feature importances – classifier
+imp_clf = pd.Series(rf_clf.feature_importances_, index=sp_feats).sort_values()
+imp_clf.plot(kind='barh', ax=axes[0], color='#4C72B0', edgecolor='white')
+axes[0].set_title('Figure 8a – RF Classifier Feature Importance\n(Spatial: predict member/casual)')
+
+# Confusion matrix
+cm = confusion_matrix(y_te, y_pred_clf)
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', ax=axes[1],
+            xticklabels=['Casual','Member'], yticklabels=['Casual','Member'])
+axes[1].set_title(f'Figure 8b – Confusion Matrix (Acc={report_clf["accuracy"]:.3f})')
+axes[1].set_xlabel('Predicted'); axes[1].set_ylabel('Actual')
+
+# Regression – actual vs predicted
+axes[2].scatter(yr_te[:3000], yr_pred[:3000], s=3, alpha=0.3, color='#4C72B0')
+max_val = min(yr_te.max(), 90)
+axes[2].plot([0,max_val],[0,max_val],'r--', linewidth=2, label='Perfect')
+axes[2].set_title(f'Figure 8c – RF Regression: Actual vs Predicted\n(R²={r2_sp:.3f})')
+axes[2].set_xlabel('Actual Duration (min)'); axes[2].set_ylabel('Predicted (min)')
+axes[2].set_xlim(0, max_val); axes[2].set_ylim(0, max_val)
+axes[2].legend()
+
+plt.tight_layout()
+plt.savefig('outputs/spatial_ml/fig8_spatial_ml_results.png')
+plt.close()
+print(" Fig 8 saved")
+
+# ── Fig 9: Feature importance – RF Regressor ──────────────────────────────────
+fig, ax = plt.subplots(figsize=(10, 6))
+imp_reg = pd.Series(rf_reg.feature_importances_, index=sp_reg_feats).sort_values()
+imp_reg.plot(kind='barh', ax=ax, color='#55A868', edgecolor='white')
+ax.set_title('Figure 9 – RF Regressor Feature Importance (Predict Duration)')
+plt.tight_layout()
+plt.savefig('outputs/spatial_ml/fig9_rf_regressor_importance.png')
+plt.close()
+print(" Fig 9 saved")
+
+# =============================================================================
+# SECTION 5 – TEMPORAL MACHINE LEARNING
+# =============================================================================
+print("\n" + "="*60)
+print("SECTION 5 – TEMPORAL ML MODELS")
+print("="*60)
+
+# ── Build temporal time series ────────────────────────────────────────────────
+daily_ts = df.groupby('date').size()
+daily_ts.index = pd.to_datetime(daily_ts.index)
+daily_ts = daily_ts.asfreq('D').fillna(0)
+
+hourly_ts = df.set_index('started_at').resample('h').size()
+
+# ── 5a. Temporal Classification – predict user type from temporal features ────
+print("\n--- 5a. Temporal Classification (predict member/casual) ---")
+t_clf_feats = ['hour','day_of_week','is_weekend','sin_hour','cos_hour',
+               'sin_dow','cos_dow','duration_min','bike_type_enc']
+t_clf_df = df[t_clf_feats + ['member_enc']].dropna()
+
+Xt = t_clf_df[t_clf_feats].values
+yt = t_clf_df['member_enc'].values
+Xt_tr, Xt_te, yt_tr, yt_te = train_test_split(Xt, yt, test_size=0.2,
+                                                random_state=42, stratify=yt)
+
+rf_t = RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=-1)
+rf_t.fit(Xt_tr, yt_tr)
+yt_pred = rf_t.predict(Xt_te)
+report_t = classification_report(yt_te, yt_pred,
+                                  target_names=['Casual','Member'], output_dict=True)
+pd.DataFrame(report_t).T.to_csv('outputs/tables/rf_temporal_classification.csv')
+print(f"  Temporal RF Accuracy: {report_t['accuracy']:.4f}")
+
+# ── 5b. Temporal Regression – predict ride count from time features ────────────
+print("\n--- 5b. Temporal Regression (predict daily ride count) ---")
+
+def make_ts_features(ts, lags=[1,7,14]):
+    df_ts = pd.DataFrame({'y': ts})
+    df_ts['t']         = np.arange(len(df_ts))
+    df_ts['sin_week']  = np.sin(2*np.pi*df_ts['t']/7)
+    df_ts['cos_week']  = np.cos(2*np.pi*df_ts['t']/7)
+    for lag in lags:
+        df_ts[f'lag_{lag}'] = df_ts['y'].shift(lag)
+    df_ts['rolling_7'] = df_ts['y'].rolling(7).mean()
+    return df_ts.dropna()
+
+ts_feat_df = make_ts_features(daily_ts)
+X_ts = ts_feat_df.drop('y', axis=1).values
+y_ts = ts_feat_df['y'].values
+
+split = int(len(X_ts) * 0.8)
+X_ts_tr, X_ts_te = X_ts[:split], X_ts[split:]
+y_ts_tr, y_ts_te = y_ts[:split], y_ts[split:]
+idx_te = ts_feat_df.index[split:]
+
+rf_ts = RandomForestRegressor(n_estimators=200, random_state=42)
+rf_ts.fit(X_ts_tr, y_ts_tr)
+y_ts_pred = rf_ts.predict(X_ts_te)
+
+mae_ts  = mean_absolute_error(y_ts_te, y_ts_pred)
+rmse_ts = np.sqrt(mean_squared_error(y_ts_te, y_ts_pred))
+r2_ts   = r2_score(y_ts_te, y_ts_pred)
+print(f"  TS Regression – MAE={mae_ts:.1f}  RMSE={rmse_ts:.1f}  R²={r2_ts:.4f}")
+
+# ── 5c. ARIMA Model ───────────────────────────────────────────────────────────
+print("\n--- 5c. ARIMA Forecasting ---")
+
+class ARIMAModel:
+    def __init__(self, p, d, q):
+        self.p, self.d, self.q = p, d, q
+
+    def _diff(self, y, d):
+        for _ in range(d): y = np.diff(y)
+        return y
+
+    def fit(self, series):
+        self._orig = np.array(series)
+        y = self._diff(self._orig, self.d)
+        n = len(y)
+        max_lag = max(self.p, self.q, 1)
+        rows = n - max_lag
+        X = np.ones((rows, 1))
+        for lag in range(1, self.p+1):
+            X = np.column_stack([X, y[max_lag-lag:n-lag]])
+        resid = np.zeros(n)
+        for _ in range(3):
+            X_fit = X.copy()
+            for lag in range(1, self.q+1):
+                r_col = resid[max_lag-lag:n-lag]
+                X_fit = np.column_stack([X_fit, r_col])
+            Y = y[max_lag:]
+            self.coef_, *_ = np.linalg.lstsq(X_fit, Y, rcond=None)
+            fitted = X_fit @ self.coef_
+            resid[max_lag:] = Y - fitted
+        self._max_lag = max_lag
+        self._y_end = y[-max_lag:]
+        self._res_end = resid[-max_lag:]
+        return self
+
+    def forecast(self, steps):
+        preds, cur_y, cur_r = [], list(self._y_end), list(self._res_end)
+        orig = list(self._orig)
+        for _ in range(steps):
+            row = [1.0]
+            for lag in range(1, self.p+1):
+                row.append(cur_y[-lag] if lag<=len(cur_y) else 0.)
+            for lag in range(1, self.q+1):
+                row.append(cur_r[-lag] if lag<=len(cur_r) else 0.)
+            pd_diff = np.dot(self.coef_, row)
+            cur_y.append(pd_diff); cur_r.append(0.)
+            val = pd_diff + orig[-1] if self.d>=1 else pd_diff
+            orig.append(val); preds.append(val)
+        return np.array(preds)
+
+split_arima = int(len(daily_ts)*0.8)
+train_ar = daily_ts.iloc[:split_arima]
+test_ar  = daily_ts.iloc[split_arima:]
+
+arima_results = {}
+for order in [(1,1,0),(1,1,1),(2,1,1)]:
+    m = ARIMAModel(*order)
+    m.fit(train_ar.values)
+    pred = m.forecast(len(test_ar))
+    mae  = mean_absolute_error(test_ar.values, pred)
+    rmse = np.sqrt(mean_squared_error(test_ar.values, pred))
+    arima_results[f'ARIMA{order}'] = {'pred':pred,'mae':mae,'rmse':rmse}
+    print(f"  ARIMA{order}: MAE={mae:.1f}  RMSE={rmse:.1f}")
+
+pd.DataFrame({k:{'MAE':v['mae'],'RMSE':v['rmse']} for k,v in arima_results.items()}).T\
+  .to_csv('outputs/tables/arima_results.csv')
+
+# ── Fig 10: Temporal ML results ───────────────────────────────────────────────
+fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+
+# Feature importance – temporal classifier
+imp_t = pd.Series(rf_t.feature_importances_, index=t_clf_feats).sort_values()
+imp_t.plot(kind='barh', ax=axes[0,0], color='#DD8452', edgecolor='white')
+axes[0,0].set_title('Figure 10a – RF Temporal Classifier Feature Importance')
+
+# Confusion matrix temporal
+cm_t = confusion_matrix(yt_te, yt_pred)
+sns.heatmap(cm_t, annot=True, fmt='d', cmap='Oranges', ax=axes[0,1],
+            xticklabels=['Casual','Member'], yticklabels=['Casual','Member'])
+axes[0,1].set_title(f'Figure 10b – Temporal RF Confusion Matrix\n(Acc={report_t["accuracy"]:.3f})')
+
+# TS Regression forecast
+axes[1,0].plot(daily_ts.index[:split], daily_ts.values[:split],
+               color='#4C72B0', alpha=0.6, label='Train')
+axes[1,0].plot(idx_te, y_ts_te, color='#DD8452', linewidth=2, label='Actual')
+axes[1,0].plot(idx_te, y_ts_pred, color='#C44E52', linewidth=2,
+               linestyle='--', label='RF Forecast')
+axes[1,0].set_title(f'Figure 10c – RF Time Series Regression\n(R²={r2_ts:.3f})')
+axes[1,0].set_xlabel('Date'); axes[1,0].set_ylabel('Daily Rides')
+axes[1,0].legend()
+
+# ARIMA forecasts
+axes[1,1].plot(train_ar.index[-15:], train_ar.values[-15:],
+               color='#4C72B0', linewidth=2, label='Train (last 15d)')
+axes[1,1].plot(test_ar.index, test_ar.values, color='#DD8452', linewidth=2, label='Actual')
+colors_a = ['#C44E52','#55A868','#8172B2']
+for (name, res), col in zip(arima_results.items(), colors_a):
+    axes[1,1].plot(test_ar.index, res['pred'], color=col,
+                   linestyle='--', linewidth=1.5, label=name)
+axes[1,1].set_title('Figure 10d – ARIMA Forecasts Comparison')
+axes[1,1].set_xlabel('Date'); axes[1,1].legend(fontsize=9)
+
+plt.tight_layout()
+plt.savefig('outputs/temporal_ml/fig10_temporal_ml.png')
+plt.close()
+print(" Fig 10 saved")
+
+# ── Fig 11: Hourly pattern & rolling stats ────────────────────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(15, 6))
+
+hourly_24 = df.groupby(['hour','member_casual']).size().unstack(fill_value=0)
+hourly_24.plot(kind='bar', ax=axes[0], color=['#DD8452','#4C72B0'],
+               edgecolor='white', width=0.8)
+axes[0].set_title('Figure 11a – Hourly Ride Pattern (Member vs Casual)')
+axes[0].set_xlabel('Hour of Day'); axes[0].set_ylabel('Ride Count')
+axes[0].tick_params(axis='x', rotation=0)
+axes[0].legend(title='User Type')
+
+rm7 = daily_ts.rolling(7).mean()
+rm3 = daily_ts.rolling(3).mean()
+axes[1].plot(daily_ts.index, daily_ts.values, alpha=0.4, color='#4C72B0', label='Daily')
+axes[1].plot(rm3.index, rm3.values, color='#55A868', linewidth=2, label='3-day MA')
+axes[1].plot(rm7.index, rm7.values, color='#C44E52', linewidth=2.5, label='7-day MA')
+axes[1].set_title('Figure 11b – Daily Ride Count with Moving Averages')
+axes[1].set_xlabel('Date'); axes[1].legend()
+
+plt.tight_layout()
+plt.savefig('outputs/temporal_ml/fig11_temporal_patterns.png')
+plt.close()
+print(" Fig 11 saved")
+
+# =============================================================================
+# SECTION 6 – SPATIAL DATA MINING
+# =============================================================================
+print("\n" + "="*60)
+print("SECTION 6 – SPATIAL DATA MINING")
+print("="*60)
+
+# ── 6a. Kernel Density Estimation (KDE) ──────────────────────────────────────
+print("\n--- 6a. KDE ---")
+kde_sample = df[['start_lng','start_lat']].dropna().sample(30000, random_state=42)
+kde = stats.gaussian_kde(kde_sample.values.T, bw_method=0.05)
+
+xmin, xmax = kde_sample['start_lng'].min(), kde_sample['start_lng'].max()
+ymin, ymax = kde_sample['start_lat'].min(), kde_sample['start_lat'].max()
+xx, yy = np.mgrid[xmin:xmax:80j, ymin:ymax:80j]
+positions = np.vstack([xx.ravel(), yy.ravel()])
+Z = np.reshape(kde(positions).T, xx.shape)
+
+fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+cf = axes[0].contourf(xx, yy, Z, levels=20, cmap='YlOrRd')
+plt.colorbar(cf, ax=axes[0], label='Density')
+axes[0].set_title('Figure 12a – KDE: Trip Origin Density')
+axes[0].set_xlabel('Longitude'); axes[0].set_ylabel('Latitude')
+
+# KDE for member vs casual separately
+for i, (label, color) in enumerate([('member','Blues'), ('casual','Oranges')]):
+    sub = df[df['member_casual']==label][['start_lng','start_lat']].dropna().sample(15000, random_state=42)
+    kde_s = stats.gaussian_kde(sub.values.T, bw_method=0.05)
+    Z_s = np.reshape(kde_s(positions).T, xx.shape)
+    if i == 0:
+        cf2 = axes[1].contourf(xx, yy, Z_s, levels=15, cmap=color, alpha=0.6)
+    else:
+        cf3 = axes[1].contourf(xx, yy, Z_s, levels=15, cmap=color, alpha=0.6)
+
+axes[1].set_title('Figure 12b – KDE Overlay: Member (Blue) vs Casual (Orange)')
+axes[1].set_xlabel('Longitude')
+patches = [Patch(color='#3182bd', label='Member'), Patch(color='#f16913', label='Casual')]
+axes[1].legend(handles=patches)
+
+plt.tight_layout()
+plt.savefig('outputs/spatial_mining/fig12_kde.png')
+plt.close()
+print(" Fig 12 saved")
+
+# ── 6b. Moran's I (Spatial Autocorrelation) ───────────────────────────────────
+print("\n--- 6b. Moran's I ---")
+
+# Aggregate to grid cells
+grid_counts = df.groupby('grid_id').agg(
+    count=('ride_id','count'),
+    lat=('start_lat','mean'),
+    lng=('start_lng','mean'),
+    pct_member=('member_enc','mean'),
+    avg_duration=('duration_min','mean')
+).reset_index()
+
+def morans_i(values, coords, k=8):
+    """Compute Moran's I using k-nearest neighbors weight matrix."""
+    n   = len(values)
+    v   = np.array(values, dtype=float)
+    v_mean = v.mean()
+    v_dev  = v - v_mean
+
+    # Build kNN weight matrix
+    nbrs = NearestNeighbors(n_neighbors=k+1).fit(coords)
+    dists, idxs = nbrs.kneighbors(coords)
+
+    W = np.zeros((n, n))
+    for i in range(n):
+        for j in idxs[i][1:]:  # skip self
+            W[i, j] = 1.0
+    # Row-normalize
+    row_sums = W.sum(axis=1, keepdims=True)
+    row_sums[row_sums == 0] = 1
+    W = W / row_sums
+
+    S0 = W.sum()
+    numerator   = n * np.sum(W * np.outer(v_dev, v_dev))
+    denominator = S0 * np.sum(v_dev**2)
+    I = numerator / denominator if denominator != 0 else 0
+
+    # Expected value and variance under normality
+    EI = -1.0 / (n - 1)
+    S1 = 0.5 * np.sum((W + W.T)**2)
+    S2 = np.sum((W.sum(axis=1) + W.sum(axis=0))**2)
+    k2 = np.mean(v_dev**4) / (np.mean(v_dev**2)**2)
+    VarI = (n * ((n**2 - 3*n + 3)*S1 - n*S2 + 3*S0**2) -
+            k2 * ((n**2 - n)*S1 - 2*n*S2 + 6*S0**2)) / \
+           ((n-1)*(n-2)*(n-3)*S0**2) - EI**2
+    z_score = (I - EI) / np.sqrt(abs(VarI)) if VarI > 0 else 0
+    p_val   = 2 * (1 - stats.norm.cdf(abs(z_score)))
+    return I, EI, z_score, p_val
+
+coords_grid = grid_counts[['lat','lng']].values
+mi_count, ei, z_count, p_count = morans_i(grid_counts['count'].values, coords_grid)
+mi_dur, _,   z_dur,   p_dur   = morans_i(grid_counts['avg_duration'].values, coords_grid)
+mi_mem, _,   z_mem,   p_mem   = morans_i(grid_counts['pct_member'].values, coords_grid)
+
+moran_res = pd.DataFrame({
+    'Variable': ['Ride Count','Avg Duration','Pct Member'],
+    "Moran's I": [round(mi_count,4), round(mi_dur,4), round(mi_mem,4)],
+    'E[I]':     [round(ei,4)]*3,
+    'Z-score':  [round(z_count,3), round(z_dur,3), round(z_mem,3)],
+    'p-value':  [round(p_count,4), round(p_dur,4), round(p_mem,4)]
+})
+moran_res.to_csv('outputs/tables/morans_i.csv', index=False)
+print(moran_res.to_string(index=False))
+
+# ── 6c. Getis-Ord G* (Hotspot Analysis) ──────────────────────────────────────
+print("\n--- 6c. Getis-Ord G* Hotspot Analysis ---")
+
+def getis_ord_g_star(values, coords, k=8):
+    """Compute local Getis-Ord G* statistic for each location."""
+    n   = len(values)
+    v   = np.array(values, dtype=float)
+    nbrs = NearestNeighbors(n_neighbors=k+1).fit(coords)
+    _, idxs = nbrs.kneighbors(coords)
+
+    x_bar = v.mean()
+    s     = v.std(ddof=0)
+
+    g_stars = []
+    for i in range(n):
+        neighbors = idxs[i][1:]
+        wi_sum    = v[neighbors].sum() + v[i]  # include self for G*
+        num_neigh = len(neighbors) + 1
+        numerator   = wi_sum - x_bar * num_neigh
+        denominator = s * np.sqrt((n * num_neigh - num_neigh**2) / (n - 1))
+        g_stars.append(numerator / denominator if denominator != 0 else 0)
+    return np.array(g_stars)
+
+grid_counts['g_star'] = getis_ord_g_star(grid_counts['count'].values, coords_grid)
+grid_counts['hotspot'] = pd.cut(grid_counts['g_star'],
+                                 bins=[-np.inf,-1.96,-0.5,0.5,1.96,np.inf],
+                                 labels=['Cold (99%)','Cold','Not Sig','Hot','Hot (99%)'])
+
+# ── Fig 12c-d + 13: Spatial Mining results ────────────────────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+
+# Moran's I scatter (spatial lag plot for ride count)
+v_dev = grid_counts['count'].values - grid_counts['count'].mean()
+nbrs_plot = NearestNeighbors(n_neighbors=9).fit(coords_grid)
+_, idxs_plot = nbrs_plot.kneighbors(coords_grid)
+spatial_lag = np.array([v_dev[idxs_plot[i][1:]].mean() for i in range(len(v_dev))])
+
+axes[0].scatter(v_dev, spatial_lag, s=8, alpha=0.5, color='#4C72B0')
+z = np.polyfit(v_dev, spatial_lag, 1)
+p_ = np.poly1d(z)
+x_line = np.linspace(v_dev.min(), v_dev.max(), 100)
+axes[0].plot(x_line, p_(x_line), 'r-', linewidth=2)
+axes[0].axhline(0, color='k', linewidth=0.5); axes[0].axvline(0, color='k', linewidth=0.5)
+axes[0].set_title(f"Figure 13a – Moran's I Scatter Plot\n(I={mi_count:.3f}, p={p_count:.4f})")
+axes[0].set_xlabel('Deviation from Mean (Ride Count)')
+axes[0].set_ylabel('Spatial Lag')
+
+# Hotspot map
+hs_colors = {'Cold (99%)':'#2166ac','Cold':'#92c5de','Not Sig':'#f7f7f7',
+             'Hot':'#f4a582','Hot (99%)':'#d6604d'}
+for hs_label in ['Cold (99%)','Cold','Not Sig','Hot','Hot (99%)']:
+    mask = grid_counts['hotspot'] == hs_label
+    axes[1].scatter(grid_counts[mask]['lng'], grid_counts[mask]['lat'],
+                    s=10, c=hs_colors[hs_label], label=hs_label, alpha=0.7)
+axes[1].set_title('Figure 13b – Getis-Ord G* Hotspot Map')
+axes[1].set_xlabel('Longitude'); axes[1].set_ylabel('Latitude')
+axes[1].legend(markerscale=2, fontsize=9, title='Hotspot Type')
+
+plt.tight_layout()
+plt.savefig('outputs/spatial_mining/fig13_moran_hotspot.png')
+plt.close()
+print(" Fig 13 saved")
+
+# ── 6d. Colocation Mining ─────────────────────────────────────────────────────
+print("\n--- 6d. Colocation Mining ---")
+
+# Participation Index: do member and casual rides co-locate in same grid cells?
+grid_member = df[df['member_casual']=='member']['grid_id'].value_counts()
+grid_casual = df[df['member_casual']=='casual']['grid_id'].value_counts()
+all_grids   = set(grid_member.index) | set(grid_casual.index)
+coloc_df    = pd.DataFrame({'member': grid_member, 'casual': grid_casual}).fillna(0)
+
+# Participation ratio per grid
+coloc_df['total_member'] = coloc_df['member'].sum()
+coloc_df['total_casual'] = coloc_df['casual'].sum()
+coloc_df['pr_member'] = coloc_df['member'] / coloc_df['total_member']
+coloc_df['pr_casual'] = coloc_df['casual'] / coloc_df['total_casual']
+pi_member = (coloc_df['pr_casual'] * (coloc_df['member']>0)).sum()
+pi_casual = (coloc_df['pr_member'] * (coloc_df['casual']>0)).sum()
+PI = min(pi_member, pi_casual)
+
+print(f"  Colocation Participation Index (PI) = {PI:.4f}")
+
+# Bike type colocation
+bike_coloc = {}
+bike_types = df['rideable_type'].unique()
+for b1, b2 in itertools.combinations(bike_types, 2):
+    g1 = set(df[df['rideable_type']==b1]['grid_id'])
+    g2 = set(df[df['rideable_type']==b2]['grid_id'])
+    n1, n2, n12 = len(g1), len(g2), len(g1&g2)
+    if n1 > 0 and n2 > 0:
+        pr1 = n12/n1; pr2 = n12/n2
+        bike_coloc[f'{b1} × {b2}'] = {'PI': round(min(pr1,pr2),4),
+                                        'Common Grids': n12}
+
+bike_coloc_df = pd.DataFrame(bike_coloc).T
+bike_coloc_df.to_csv('outputs/tables/colocation_bike_types.csv')
+print(bike_coloc_df)
+
+# ── Fig 14: Colocation and grid analysis ──────────────────────────────────────
+fig, axes = plt.subplots(1, 2, figsize=(15, 6))
+
+# Top-30 grid cells: member vs casual count scatter
+top_grids = coloc_df.nlargest(30, 'member')
+axes[0].scatter(top_grids['member'], top_grids['casual'],
+                s=60, alpha=0.7, color='#4C72B0')
+for g in top_grids.index[:5]:
+    axes[0].annotate(g[:12], (top_grids.loc[g,'member'], top_grids.loc[g,'casual']),
+                     fontsize=7, alpha=0.7)
+axes[0].set_title(f'Figure 14a – Member vs Casual Count per Grid (PI={PI:.3f})')
+axes[0].set_xlabel('Member Rides'); axes[0].set_ylabel('Casual Rides')
+
+# Bike type colocation bar
+if not bike_coloc_df.empty:
+    bike_coloc_df['PI'].plot(kind='bar', ax=axes[1], color='#55A868', edgecolor='white')
+    axes[1].set_title('Figure 14b – Bike Type Colocation (Participation Index)')
+    axes[1].set_xlabel('Bike Type Pair'); axes[1].set_ylabel('PI')
+    axes[1].tick_params(axis='x', rotation=30)
+
+plt.tight_layout()
+plt.savefig('outputs/spatial_mining/fig14_colocation.png')
+plt.close()
+print(" Fig 14 saved")
+
+# =============================================================================
+# SECTION 7 – TEMPORAL DATA MINING
+# =============================================================================
+print("\n" + "="*60)
+print("SECTION 7 – TEMPORAL DATA MINING")
+print("="*60)
+
+# ── 7a. Temporal Decomposition ────────────────────────────────────────────────
+print("\n--- 7a. Temporal Decomposition ---")
+ts = daily_ts.values.astype(float)
+n  = len(ts)
+PERIOD = 7
+
+# CMA trend
+half = PERIOD // 2
+trend = np.full(n, np.nan)
+for i in range(half, n-half):
+    trend[i] = np.mean(ts[i-half:i+half+1])
+
+# Seasonal
+detrended = ts - trend
+seasonal  = np.full(n, np.nan)
+for day in range(PERIOD):
+    idx = np.arange(day, n, PERIOD)
+    vals = detrended[idx]
+    mean_s = np.nanmean(vals)
+    for i in idx:
+        seasonal[i] = mean_s
+
+residual = ts - trend - seasonal
+
+# ── Fig 15: Decomposition ─────────────────────────────────────────────────────
+fig, axes = plt.subplots(4, 1, figsize=(14, 12), sharex=True)
+components = [('Observed', ts,'#4C72B0'),
+              ('Trend (CMA-7)', trend,'#C44E52'),
+              ('Seasonal (Weekly)', seasonal,'#55A868'),
+              ('Residual', residual,'#8172B2')]
+for ax, (label, data, color) in zip(axes, components):
+    ax.plot(daily_ts.index, data, color=color, linewidth=1.6)
+    ax.set_ylabel(label)
+    ax.grid(True, alpha=0.3)
+axes[0].set_title('Figure 15 – Additive Time Series Decomposition')
+axes[-1].set_xlabel('Date')
+plt.tight_layout()
+plt.savefig('outputs/temporal_mining/fig15_decomposition.png')
+plt.close()
+print(" Fig 15 saved")
+
+# ── 7b. ACF & Stationarity ────────────────────────────────────────────────────
+print("\n--- 7b. Stationarity & ACF ---")
+
+def acf_manual(series, nlags=25):
+    y = np.array(series) - np.mean(series)
+    n = len(y)
+    denom = np.sum(y**2)
+    acf_v = [1.0]
+    for lag in range(1, nlags+1):
+        acf_v.append(np.sum(y[:n-lag]*y[lag:]) / denom)
+    return np.array(acf_v)
+
+def adf_simple(series):
+    y  = np.array(series)
+    dy = np.diff(y)
+    n  = len(dy)
+    X  = np.column_stack([np.ones(n-1), y[:-2], dy[:-1]])
+    Y  = dy[1:]
+    b, *_ = np.linalg.lstsq(X, Y, rcond=None)
+    fit = X @ b
+    resid = Y - fit
+    sigma2 = np.sum(resid**2) / (n - X.shape[1])
+    se = np.sqrt(np.diag(sigma2 * np.linalg.pinv(X.T@X)))
+    t_stat = b[1] / se[1]
+    p_val  = stats.t.cdf(t_stat, df=n-X.shape[1])
+    return t_stat, p_val
+
+adf_orig = adf_simple(daily_ts.values)
+adf_diff = adf_simple(np.diff(daily_ts.values))
+print(f"  ADF original:    t={adf_orig[0]:.3f}, p={adf_orig[1]:.4f}")
+print(f"  ADF 1st diff:    t={adf_diff[0]:.3f}, p={adf_diff[1]:.4f}")
+
+acf_orig = acf_manual(daily_ts.values)
+acf_diff = acf_manual(np.diff(daily_ts.values))
+ci_orig = 1.96/np.sqrt(len(daily_ts))
+ci_diff = 1.96/np.sqrt(len(daily_ts)-1)
+
+fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+lags_x = np.arange(len(acf_orig))
+for ax, vals, ci, title in [
+        (axes[0,0], acf_orig, ci_orig, 'Figure 16a – ACF (Original)'),
+        (axes[0,1], acf_diff, ci_diff, 'Figure 16b – ACF (1st Difference)')]:
+    ax.bar(lags_x, vals, color='#4C72B0', alpha=0.7, width=0.5)
+    ax.fill_between(lags_x, -ci, ci, color='grey', alpha=0.2)
+    ax.axhline(0, color='black', linewidth=0.8)
+    ax.set_title(title); ax.set_xlabel('Lag (days)'); ax.set_ylabel('ACF')
+
+# Rolling stats
+for ax, s, title in [
+        (axes[1,0], daily_ts, 'Figure 16c – Rolling Stats (Original)'),
+        (axes[1,1], pd.Series(np.diff(daily_ts.values), index=daily_ts.index[1:]),
+         'Figure 16d – Rolling Stats (1st Diff)')]:
+    rm = s.rolling(7).mean(); rs = s.rolling(7).std()
+    ax.plot(s.index, s.values, alpha=0.4, color='#4C72B0', label='Series')
+    ax.plot(rm.index, rm.values, color='#C44E52', linewidth=2, label='Mean')
+    ax.plot(rs.index, rs.values, color='#55A868', linewidth=1.5,
+            linestyle='--', label='Std')
+    ax.set_title(title); ax.legend(fontsize=9)
+
+plt.tight_layout()
+plt.savefig('outputs/temporal_mining/fig16_stationarity_acf.png')
+plt.close()
+print(" Fig 16 saved")
+
+# ── 7c. Temporal Anomaly Detection ────────────────────────────────────────────
+print("\n--- 7c. Temporal Anomaly Detection ---")
+
+# Z-score method on daily counts
+daily_z = (daily_ts - daily_ts.mean()) / daily_ts.std()
+z_anomalies = daily_ts[np.abs(daily_z) > 1.5]
+
+# IQR method
+Q1, Q3 = daily_ts.quantile(0.25), daily_ts.quantile(0.75)
+IQR = Q3 - Q1
+iqr_anomalies = daily_ts[(daily_ts < Q1-1.5*IQR) | (daily_ts > Q3+1.5*IQR)]
+
+# Isolation Forest on hourly features
+hourly_feats = df.groupby('hour').agg(
+    count=('ride_id','count'), avg_dur=('duration_min','mean'),
+    pct_member=('member_enc','mean')
+).reset_index()
+iso = IsolationForest(contamination=0.1, random_state=42)
+hourly_feats['anomaly'] = iso.fit_predict(hourly_feats[['count','avg_dur','pct_member']])
+anomalous_hours = hourly_feats[hourly_feats['anomaly']==-1]['hour'].tolist()
+print(f"  Z-score anomaly days: {len(z_anomalies)}")
+print(f"  IQR anomaly days:     {len(iqr_anomalies)}")
+print(f"  IF anomalous hours:   {anomalous_hours}")
+
+# LOF on daily features
+daily_feat = pd.DataFrame({
+    'count':  daily_ts.values,
+    'dow':    daily_ts.index.dayofweek,
+    'lag1':   np.roll(daily_ts.values, 1)
+})
+lof = LocalOutlierFactor(n_neighbors=5)
+daily_feat['lof'] = lof.fit_predict(daily_feat)
+lof_anomalies = daily_ts[daily_feat['lof'].values == -1]
+print(f"  LOF anomaly days:     {len(lof_anomalies)}")
+
+# ── Fig 17: Anomaly detection ─────────────────────────────────────────────────
+fig, axes = plt.subplots(2, 2, figsize=(16, 11))
+
+# Z-score
+axes[0,0].plot(daily_ts.index, daily_ts.values, color='#4C72B0', linewidth=1.5, label='Daily Count')
+axes[0,0].scatter(z_anomalies.index, z_anomalies.values, color='red', s=80, zorder=5, label='Z-score Anomaly')
+axes[0,0].axhline(daily_ts.mean()+1.5*daily_ts.std(), color='orange', linestyle='--', linewidth=1, label='±1.5σ')
+axes[0,0].axhline(daily_ts.mean()-1.5*daily_ts.std(), color='orange', linestyle='--', linewidth=1)
+axes[0,0].set_title('Figure 17a – Z-score Temporal Anomaly Detection')
+axes[0,0].legend(fontsize=9)
+
+# IQR
+axes[0,1].plot(daily_ts.index, daily_ts.values, color='#4C72B0', linewidth=1.5, label='Daily Count')
+axes[0,1].scatter(iqr_anomalies.index, iqr_anomalies.values,
+                   color='purple', s=80, zorder=5, label='IQR Anomaly')
+axes[0,1].axhline(Q3+1.5*IQR, color='green', linestyle='--', linewidth=1, label='IQR bounds')
+axes[0,1].axhline(Q1-1.5*IQR, color='green', linestyle='--', linewidth=1)
+axes[0,1].set_title('Figure 17b – IQR Temporal Anomaly Detection')
+axes[0,1].legend(fontsize=9)
+
+# LOF
+axes[1,0].plot(daily_ts.index, daily_ts.values, color='#4C72B0', linewidth=1.5, label='Daily Count')
+axes[1,0].scatter(lof_anomalies.index, lof_anomalies.values,
+                   color='#C44E52', s=80, zorder=5, label='LOF Anomaly')
+axes[1,0].set_title('Figure 17c – LOF Temporal Anomaly Detection')
+axes[1,0].legend(fontsize=9)
+
+# Isolation Forest – hourly
+colors_if = ['#C44E52' if x==-1 else '#4C72B0' for x in hourly_feats['anomaly']]
+axes[1,1].bar(hourly_feats['hour'], hourly_feats['count'], color=colors_if, edgecolor='white')
+axes[1,1].set_title('Figure 17d – Isolation Forest Anomalous Hours')
+axes[1,1].set_xlabel('Hour of Day'); axes[1,1].set_ylabel('Ride Count')
+axes[1,1].legend(handles=[Patch(color='#C44E52',label='Anomaly'),
+                            Patch(color='#4C72B0',label='Normal')], fontsize=9)
+
+plt.tight_layout()
+plt.savefig('outputs/temporal_mining/fig17_anomaly_detection.png')
+plt.close()
+print(" Fig 17 saved")
+
+# ── 7d. Temporal Sequence & Motif Mining ─────────────────────────────────────
+print("\n--- 7d. Sequence & Motif Mining ---")
+
+# Discretize daily count into Low / Medium / High
+daily_df = pd.DataFrame({'count': daily_ts.values}, index=daily_ts.index)
+daily_df['level'] = pd.qcut(daily_df['count'], q=3,
+                              labels=['L','M','H'], duplicates='drop')
+sequence = ''.join(daily_df['level'].values)
+print(f"  Level sequence: {sequence}")
+
+# Find recurring subsequences (motifs) of length 3–5
+def find_motifs(seq, length=3, top=5):
+    motif_counts = {}
+    for i in range(len(seq)-length+1):
+        s = seq[i:i+length]
+        motif_counts[s] = motif_counts.get(s,0) + 1
+    sorted_m = sorted(motif_counts.items(), key=lambda x:-x[1])
+    return sorted_m[:top]
+
+all_motifs = {}
+for l in [3, 4, 5]:
+    all_motifs[l] = find_motifs(sequence, length=l)
+    print(f"  Top motifs (len={l}): {all_motifs[l][:3]}")
+
+# State transition matrix
+states = ['L','M','H']
+trans = pd.DataFrame(0, index=states, columns=states)
+for i in range(len(sequence)-1):
+    if sequence[i] in states and sequence[i+1] in states:
+        trans.loc[sequence[i], sequence[i+1]] += 1
+trans_norm = trans.div(trans.sum(axis=1).replace(0,1), axis=0)
+trans_norm.to_csv('outputs/tables/state_transition_matrix.csv')
+print(f"  State transition matrix:\n{trans_norm.round(3)}")
+
+# ── Fig 18: Sequence mining results ───────────────────────────────────────────
+fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+
+# Level sequence plot
+level_colors = {'L':'#4C72B0','M':'#55A868','H':'#C44E52'}
+for i, date in enumerate(daily_df.index):
+    axes[0].bar(date, daily_df.iloc[i]['count'],
+                color=level_colors[daily_df.iloc[i]['level']], width=0.9)
+axes[0].set_title('Figure 18a – Daily Count Discretized (L/M/H)')
+axes[0].set_xlabel('Date'); axes[0].set_ylabel('Ride Count')
+handles_seq = [Patch(color=c, label=l) for l, c in level_colors.items()]
+axes[0].legend(handles=handles_seq, title='Level')
+
+# Transition heatmap
+sns.heatmap(trans_norm, annot=True, fmt='.2f', cmap='YlOrRd',
+            ax=axes[1], linewidths=0.5)
+axes[1].set_title('Figure 18b – Level State Transition Matrix')
+axes[1].set_xlabel('Next State'); axes[1].set_ylabel('Current State')
+
+# Top motifs bar
+top3 = all_motifs[3][:8]
+labels_m = [m[0] for m in top3]
+counts_m = [m[1] for m in top3]
+axes[2].bar(labels_m, counts_m, color='#8172B2', edgecolor='white')
+axes[2].set_title('Figure 18c – Top-8 Recurring Motifs (Length=3)')
+axes[2].set_xlabel('Motif Pattern'); axes[2].set_ylabel('Frequency')
+
+plt.tight_layout()
+plt.savefig('outputs/temporal_mining/fig18_sequence_motifs.png')
+plt.close()
+print(" Fig 18 saved")
+
+# ── 7e. Peak Detection ────────────────────────────────────────────────────────
+print("\n--- 7e. Peak Detection ---")
+peaks, props = find_peaks(daily_ts.values, prominence=1000, distance=2)
+troughs, _ = find_peaks(-daily_ts.values, prominence=500, distance=2)
+print(f"  Peaks detected: {len(peaks)} | Troughs: {len(troughs)}")
+
+fig, ax = plt.subplots(figsize=(14, 5))
+ax.plot(daily_ts.index, daily_ts.values, color='#4C72B0', linewidth=2)
+ax.scatter(daily_ts.index[peaks],   daily_ts.values[peaks],
+           color='red',    s=100, zorder=5, label=f'Peaks ({len(peaks)})')
+ax.scatter(daily_ts.index[troughs], daily_ts.values[troughs],
+           color='green',  s=100, zorder=5, label=f'Troughs ({len(troughs)})')
+ax.set_title('Figure 19 – Peak and Trough Detection in Daily Ride Counts')
+ax.set_xlabel('Date'); ax.set_ylabel('Ride Count')
+ax.legend()
+plt.tight_layout()
+plt.savefig('outputs/temporal_mining/fig19_peak_detection.png')
+plt.close()
+print(" Fig 19 saved")
+
+# =============================================================================
+# SECTION 8 – JOINT SPATIAL-TEMPORAL INFERENCE
+# =============================================================================
+print("\n" + "="*60)
+print("SECTION 8 – JOINT SPATIO-TEMPORAL INFERENCE")
+print("="*60)
+
+# ── 8a. XGBoost-style with sklearn (GBM) for joint prediction ─────────────────
+print("\n--- 8a. Gradient Boosting – Joint ST Model ---")
+from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
+
+joint_feats = ['sin_hour','cos_hour','sin_dow','cos_dow','is_weekend',
+               'start_lat','start_lng','dist_center_km',
+               'trip_distance_km','speed_kmh','sin_bearing','cos_bearing',
+               'bike_type_enc']
+joint_df = df[joint_feats + ['member_enc','duration_min']].dropna()
+
+# Sample for speed
+joint_sample = joint_df.sample(min(60000, len(joint_df)), random_state=42)
+X_j = joint_sample[joint_feats].values
+y_j = joint_sample['member_enc'].values
+
+Xj_tr, Xj_te, yj_tr, yj_te = train_test_split(X_j, y_j, test_size=0.2,
+                                                  random_state=42, stratify=y_j)
+gb_clf = GradientBoostingClassifier(n_estimators=100, max_depth=4, random_state=42)
+gb_clf.fit(Xj_tr, yj_tr)
+yj_pred = gb_clf.predict(Xj_te)
+report_gb = classification_report(yj_te, yj_pred,
+                                   target_names=['Casual','Member'], output_dict=True)
+print(f"  GB Classifier Accuracy: {report_gb['accuracy']:.4f}")
+pd.DataFrame(report_gb).T.to_csv('outputs/tables/gb_joint_classification.csv')
+
+# GB Regressor for duration
+yr_j = joint_sample['duration_min'].values
+Xjr_tr, Xjr_te, yjr_tr, yjr_te = train_test_split(X_j, yr_j, test_size=0.2, random_state=42)
+gb_reg = GradientBoostingRegressor(n_estimators=100, max_depth=4, random_state=42)
+gb_reg.fit(Xjr_tr, yjr_tr)
+yjr_pred = gb_reg.predict(Xjr_te)
+r2_gb   = r2_score(yjr_te, yjr_pred)
+mae_gb  = mean_absolute_error(yjr_te, yjr_pred)
+rmse_gb = np.sqrt(mean_squared_error(yjr_te, yjr_pred))
+print(f"  GB Regressor – MAE={mae_gb:.2f}  RMSE={rmse_gb:.2f}  R²={r2_gb:.4f}")
+
+# ── Fig 20: Joint model results ────────────────────────────────────────────────
+fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+
+# Feature importance
+imp_gb = pd.Series(gb_clf.feature_importances_, index=joint_feats).sort_values()
+imp_gb.plot(kind='barh', ax=axes[0], color='#C44E52', edgecolor='white')
+axes[0].set_title('Figure 20a – GB Classifier Feature Importance\n(Joint Spatio-Temporal)')
+
+# Confusion matrix
+cm_gb = confusion_matrix(yj_te, yj_pred)
+sns.heatmap(cm_gb, annot=True, fmt='d', cmap='Reds', ax=axes[1],
+            xticklabels=['Casual','Member'], yticklabels=['Casual','Member'])
+axes[1].set_title(f'Figure 20b – GB Joint Model Confusion Matrix\n(Acc={report_gb["accuracy"]:.3f})')
+
+# Actual vs predicted duration
+axes[2].scatter(yjr_te[:3000], yjr_pred[:3000], s=3, alpha=0.3, color='#C44E52')
+axes[2].plot([0,90],[0,90],'b--', linewidth=2, label='Perfect')
+axes[2].set_xlim(0,90); axes[2].set_ylim(0,90)
+axes[2].set_title(f'Figure 20c – GB Regression: Actual vs Predicted\n(R²={r2_gb:.3f})')
+axes[2].set_xlabel('Actual Duration (min)'); axes[2].set_ylabel('Predicted')
+axes[2].legend()
+
+plt.tight_layout()
+plt.savefig('outputs/joint/fig20_joint_gb.png')
+plt.close()
+print(" Fig 20 saved")
+
+# ── 8b. Spatio-temporal heatmap: weekday vs weekend spatial patterns ───────────
+print("\n--- 8b. Spatial patterns: Weekday vs Weekend ---")
+fig, axes = plt.subplots(2, 2, figsize=(16, 13))
+
+for ax_row, (member_label, member_val) in enumerate([('Member',1),('Casual',0)]):
+    for ax_col, (time_label, weekend_val) in enumerate([('Weekday',0),('Weekend',1)]):
+        sub = df[(df['member_enc']==member_val) & (df['is_weekend']==weekend_val)]
+        sub_s = sub.sample(min(10000, len(sub)), random_state=42)
+        ax = axes[ax_row, ax_col]
+        hb = ax.hexbin(sub_s['start_lng'], sub_s['start_lat'],
+                       gridsize=40, cmap='YlOrRd', mincnt=1)
+        plt.colorbar(hb, ax=ax, label='Rides')
+        ax.set_title(f'Figure 21 – {member_label} / {time_label} (n={len(sub):,})')
+        ax.set_xlabel('Longitude'); ax.set_ylabel('Latitude')
+
+plt.suptitle('Figure 21 – Spatial Density: Member/Casual × Weekday/Weekend', fontsize=13)
+plt.tight_layout()
+plt.savefig('outputs/joint/fig21_spatiotemporal_patterns.png')
+plt.close()
+print(" Fig 21 saved")
+
+# ── 8c. Cluster-temporal profile ─────────────────────────────────────────────
+print("\n--- 8c. Cluster Temporal Profile ---")
+
+# Assign K-Means cluster to full dataset
+df_clust = df[['start_lat','start_lng','hour','is_weekend',
+               'duration_min','member_enc']].dropna().copy()
+df_clust['cluster'] = km_best.predict(df_clust[['start_lat','start_lng']])
+
+cluster_time = df_clust.groupby(['cluster','hour'])['member_enc'].mean().unstack(fill_value=0)
+
+fig, ax = plt.subplots(figsize=(14, 7))
+for c in range(best_k):
+    if c in cluster_time.index:
+        ax.plot(cluster_time.columns, cluster_time.loc[c],
+                label=f'Cluster {c}', linewidth=2, marker='o', markersize=4)
+ax.set_title('Figure 22 – Hourly Member Ratio per Spatial Cluster\n(Joint Spatio-Temporal Profile)')
+ax.set_xlabel('Hour of Day'); ax.set_ylabel('Fraction of Member Rides')
+ax.legend(title='Cluster', bbox_to_anchor=(1.01,1))
+plt.tight_layout()
+plt.savefig('outputs/joint/fig22_cluster_temporal.png')
+plt.close()
+print(" Fig 22 saved")
+
+# ── 8d. Network graph – Station co-usage ──────────────────────────────────────
+print("\n--- 8d. Station Network Graph ---")
+# Top stations by ride count
+top_stations = df['start_station_name'].value_counts().head(20).index.tolist()
+station_pairs = df[df['start_station_name'].isin(top_stations) &
+                   df['end_station_name'].isin(top_stations) &
+                   (df['start_station_name'] != df['end_station_name'])]
+
+edge_weights = station_pairs.groupby(['start_station_name','end_station_name']).size()
+edge_weights = edge_weights[edge_weights >= 5].reset_index(name='weight')
+
+G = nx.DiGraph()
+for _, row in edge_weights.iterrows():
+    G.add_edge(row['start_station_name'], row['end_station_name'], weight=row['weight'])
+
+print(f"  Graph nodes: {G.number_of_nodes()} | Edges: {G.number_of_edges()}")
+
+fig, ax = plt.subplots(figsize=(14, 10))
+pos = nx.spring_layout(G, seed=42, k=2)
+node_sizes = [G.degree(n)*80 for n in G.nodes()]
+edge_widths = [G[u][v]['weight']/50 for u,v in G.edges()]
+nx.draw_networkx_nodes(G, pos, node_size=node_sizes, node_color='#4C72B0',
+                        alpha=0.8, ax=ax)
+nx.draw_networkx_edges(G, pos, width=edge_widths, edge_color='grey',
+                        alpha=0.6, arrows=True, arrowsize=15, ax=ax)
+nx.draw_networkx_labels(G, pos, font_size=7, ax=ax)
+ax.set_title('Figure 23 – Station Network Graph (Top-20 Stations)')
+ax.axis('off')
+plt.tight_layout()
+plt.savefig('outputs/joint/fig23_station_network.png')
+plt.close()
+
+# Network centrality
+centrality = nx.degree_centrality(G)
+cent_df = pd.Series(centrality).sort_values(ascending=False).head(10).reset_index()
+cent_df.columns = ['Station','Degree Centrality']
+cent_df.to_csv('outputs/tables/station_centrality.csv', index=False)
+print(" Fig 23 saved")
+
+# ── 8e. Summary model comparison table ────────────────────────────────────────
+print("\n--- 8e. Model Comparison Summary ---")
+
+model_comparison = pd.DataFrame([
+    {'Model':'RF Spatial Classifier',     'Task':'Classify Member/Casual',
+     'Features':'Spatial',   'Accuracy':round(report_clf['accuracy'],4), 'R2':'-',
+     'RMSE':'-'},
+    {'Model':'RF Temporal Classifier',    'Task':'Classify Member/Casual',
+     'Features':'Temporal',  'Accuracy':round(report_t['accuracy'],4), 'R2':'-',
+     'RMSE':'-'},
+    {'Model':'GB Joint Classifier',       'Task':'Classify Member/Casual',
+     'Features':'Joint ST',  'Accuracy':round(report_gb['accuracy'],4), 'R2':'-',
+     'RMSE':'-'},
+    {'Model':'RF Spatial Regressor',      'Task':'Predict Duration',
+     'Features':'Spatial',   'Accuracy':'-',
+     'R2':round(r2_sp,4), 'RMSE':round(rmse_sp,2)},
+    {'Model':'RF TS Regressor',           'Task':'Predict Daily Count',
+     'Features':'Temporal',  'Accuracy':'-',
+     'R2':round(r2_ts,4), 'RMSE':round(rmse_ts,1)},
+    {'Model':'GB Joint Regressor',        'Task':'Predict Duration',
+     'Features':'Joint ST',  'Accuracy':'-',
+     'R2':round(r2_gb,4), 'RMSE':round(rmse_gb,2)},
+    {'Model':'ARIMA(1,1,1)',              'Task':'Forecast Daily Count',
+     'Features':'Temporal',  'Accuracy':'-',
+     'R2':'-', 'RMSE':round(arima_results['ARIMA(1, 1, 1)']['rmse'],1)},
+])
+model_comparison.to_csv('outputs/tables/model_comparison.csv', index=False)
+print(model_comparison.to_string(index=False))
+
+# ── Fig 24: Final joint visualization ─────────────────────────────────────────
+fig = plt.figure(figsize=(18, 14))
+gs = gridspec.GridSpec(3, 3, figure=fig, hspace=0.4, wspace=0.35)
+
+# (0,0-1): Spatial clusters + temporal annotation
+ax00 = fig.add_subplot(gs[0, :2])
+for c in range(best_k):
+    mask = coords['cluster'] == c
+    ax00.scatter(coords[mask]['start_lng'], coords[mask]['start_lat'],
+                 s=0.5, alpha=0.3, color=colors_k[c], label=f'C{c}')
+ax00.scatter(centers[:,1], centers[:,0], s=250, c='black', marker='X', zorder=5)
+ax00.set_title('Figure 24a – K-Means Spatial Clusters (Bike-Share Origins)')
+ax00.set_xlabel('Longitude'); ax00.set_ylabel('Latitude')
+ax00.legend(markerscale=8, fontsize=9, loc='lower right', title='Cluster')
+
+# (0,2): Model accuracy comparison
+ax02 = fig.add_subplot(gs[0, 2])
+clf_models = ['RF Spatial\nClf','RF Temporal\nClf','GB Joint\nClf']
+clf_acc    = [report_clf['accuracy'], report_t['accuracy'], report_gb['accuracy']]
+bars02 = ax02.bar(clf_models, clf_acc, color=['#4C72B0','#DD8452','#C44E52'], edgecolor='white')
+for bar, val in zip(bars02, clf_acc):
+    ax02.text(bar.get_x()+bar.get_width()/2, bar.get_height()+0.005,
+              f'{val:.3f}', ha='center', fontsize=10)
+ax02.set_ylim(0.5, 1.0)
+ax02.set_title('Figure 24b – Classifier Accuracy\n(Spatial vs Temporal vs Joint)')
+ax02.set_ylabel('Accuracy')
+
+# (1, :): Daily time series + anomalies
+ax10 = fig.add_subplot(gs[1, :])
+ax10.plot(daily_ts.index, daily_ts.values, color='#4C72B0', linewidth=2, label='Daily Rides')
+ax10.scatter(z_anomalies.index, z_anomalies.values, color='red', s=100, zorder=5, label='Anomaly')
+rm = daily_ts.rolling(7).mean()
+ax10.plot(rm.index, rm.values, color='#C44E52', linewidth=2.5, linestyle='--', label='7-day MA')
+ax10.set_title('Figure 24c – Daily Ride Count with Anomalies & 7-day Moving Average')
+ax10.set_xlabel('Date'); ax10.set_ylabel('Rides'); ax10.legend()
+
+# (2,0): Hotspot map
+ax20 = fig.add_subplot(gs[2, 0])
+for hs_label in ['Cold (99%)','Cold','Not Sig','Hot','Hot (99%)']:
+    mask = grid_counts['hotspot'] == hs_label
+    ax20.scatter(grid_counts[mask]['lng'], grid_counts[mask]['lat'],
+                 s=8, c=hs_colors[hs_label], label=hs_label, alpha=0.7)
+ax20.set_title('Figure 24d – Getis-Ord G* Hotspot Map')
+ax20.set_xlabel('Longitude'); ax20.set_ylabel('Latitude')
+ax20.legend(fontsize=7, title='Hotspot')
+
+# (2,1): Transition matrix
+ax21 = fig.add_subplot(gs[2, 1])
+sns.heatmap(trans_norm, annot=True, fmt='.2f', cmap='YlOrRd',
+            ax=ax21, linewidths=0.5)
+ax21.set_title('Figure 24e – L/M/H State Transitions')
+
+# (2,2): Regressor R² comparison
+ax22 = fig.add_subplot(gs[2, 2])
+reg_names  = ['RF Spatial\nReg','RF TS\nReg','GB Joint\nReg']
+reg_r2s    = [r2_sp, r2_ts, r2_gb]
+reg_colors = ['#4C72B0','#DD8452','#C44E52']
+bars22 = ax22.bar(reg_names, [max(0,r) for r in reg_r2s], color=reg_colors, edgecolor='white')
+for bar, val in zip(bars22, reg_r2s):
+    ax22.text(bar.get_x()+bar.get_width()/2, max(0,val)+0.01,
+              f'{val:.3f}', ha='center', fontsize=10)
+ax22.set_title('Figure 24f – Regressor R² Comparison')
+ax22.set_ylabel('R²')
+
+plt.suptitle('Figure 24 – Joint Spatio-Temporal Inference Dashboard\n(Divvy Bike-Share, Chicago, April 2022)',
+             fontsize=14, y=1.01)
+plt.savefig('outputs/joint/fig24_joint_dashboard.png', bbox_inches='tight')
+plt.close()
+print(" Fig 24 (joint dashboard) saved")
+
+# =============================================================================
+# FINAL SUMMARY
+# =============================================================================
+print("\n" + "="*60)
+print("FINAL SUMMARY – AID843 A3: Divvy Spatio-Temporal Analysis")
+print("="*60)
+png_count = sum(1 for r,d,fs in os.walk('outputs') for f in fs if f.endswith('.png'))
+csv_count = sum(1 for r,d,fs in os.walk('outputs') for f in fs if f.endswith('.csv'))
+print(f"\n  Figures (PNG) : {png_count}")
+print(f"  Tables  (CSV) : {csv_count}")
+print(f"\n  Dataset       : {len(df):,} rides | April 2022 | Chicago")
+print(f"\n  Spatial ML:")
+print(f"    K-Means (best K={best_k})")
+print(f"    DBSCAN  ({n_clusters_db} clusters, {n_noise_db} noise)")
+print(f"    RF Spatial Classifier  Acc={report_clf['accuracy']:.4f}")
+print(f"    RF Spatial Regressor   R²={r2_sp:.4f}")
+print(f"\n  Temporal ML:")
+print(f"    RF Temporal Classifier Acc={report_t['accuracy']:.4f}")
+print(f"    RF TS Regressor        R²={r2_ts:.4f}")
+print(f"    Best ARIMA RMSE        ={min(v['rmse'] for v in arima_results.values()):.1f}")
+print(f"\n  Joint (GB):")
+print(f"    GB Classifier  Acc={report_gb['accuracy']:.4f}")
+print(f"    GB Regressor   R²={r2_gb:.4f}")
+print(f"\n  Spatial Mining:")
+print(f"    Moran's I (ride count) = {mi_count:.4f}  z={z_count:.3f}  p={p_count:.4f}")
+print(f"    Colocation PI (member/casual) = {PI:.4f}")
+print(f"\n  Temporal Mining:")
+print(f"    Anomalies (Z-score): {len(z_anomalies)} days")
+print(f"    Anomalies (LOF):     {len(lof_anomalies)} days")
+print(f"    Top motif (len=3):   {all_motifs[3][0]}")
+print("="*60)
+print(" ALL OUTPUTS SAVED")
+
+# List all files
+print("\n=== OUTPUT FILES ===")
+for root, dirs, files in sorted(os.walk('outputs')):
+    dirs.sort()
+    for f in sorted(files):
+        path = os.path.join(root, f)
+        size = os.path.getsize(path)/1024
+        print(f"  {path:<60}  {size:>7.1f} KB")
